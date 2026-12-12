@@ -8,6 +8,7 @@ VERSION="1.0.0"
 BUILD_DIR="$ROOT_DIR/build"
 APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
 INSTALL_TO_APPS="${INSTALL_TO_APPS:-0}"
+CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
 
 cd "$ROOT_DIR"
 
@@ -63,14 +64,14 @@ EOF
 
 echo -n "APPL????" > "$APP_BUNDLE/Contents/PkgInfo"
 
-# Ad-hoc code sign so macOS LaunchServices & SMAppService treat the bundle cleanly.
-codesign --force --deep --sign - "$APP_BUNDLE"
+# Sign with Hardened Runtime (ad-hoc by default; pass CODESIGN_IDENTITY for Developer ID).
+codesign --force --deep --options runtime --sign "$CODESIGN_IDENTITY" "$APP_BUNDLE"
 
 echo "Built: $APP_BUNDLE"
 
 if [[ "$INSTALL_TO_APPS" == "1" ]]; then
   pkill -x "$APP_NAME" 2>/dev/null || true
   rm -rf "/Applications/$APP_NAME.app"
-  cp -R "$APP_BUNDLE" "/Applications/$APP_NAME.app"
+  ditto "$APP_BUNDLE" "/Applications/$APP_NAME.app"
   echo "Installed: /Applications/$APP_NAME.app"
 fi

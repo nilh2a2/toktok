@@ -76,7 +76,9 @@ public actor PiScanner {
         }
 
         guard ts.isFinite else { return nil }
-        let model = ScannerHelpers.nonEmptyString(message["model"]) ?? "unknown"
+        let rawModel = ScannerHelpers.nonEmptyString(message["model"]) ?? "unknown"
+        let sanitizedModel = TokSpeedFormatting.sanitizeModelName(rawModel)
+        let model = sanitizedModel.isEmpty ? "unknown" : sanitizedModel
         return TokenSample(
             startMs: ts,
             durationMs: durationMs,

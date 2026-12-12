@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Shared file-scanning, JSONL-reading, and timestamp/number parsing utilities
@@ -39,19 +40,36 @@ enum ScannerHelpers {
         return paths
     }
 
-    /// Reads newly appended complete newline-terminated lines from `path` starting at `currentOffset`.
+    static let defaultChunkSize = 1_048_576     // 1 MiB per read
+    static let defaultMaxLineBytes = 4_194_304  // 4 MiB max buffered line
+
+    /// Reads newly appended complete newline-terminated lines from `path` starting at `currentOffset`
+    /// using bounded chunked I/O so large files or oversized lines never exhaust memory.
     /// Calls `onTruncate` if the file shrank below `currentOffset`.
     /// Returns the updated byte offset if the file was truncated or new complete lines were consumed.
     static func readCompleteLines(
         atPath path: String,
         from currentOffset: UInt64,
+        chunkSize: Int = defaultChunkSize,
+        maxLineBytes: Int = defaultMaxLineBytes,
         onTruncate: () -> Void,
         onLine: (String) -> Void
     ) -> UInt64? {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
-              let fileSize = attrs[.size] as? UInt64
-        else { return nil }
+        // Open directly with O_NOFOLLOW + O_NONBLOCK and verify via fstat to avoid
+        // symlink/FIFO TOCTOU races between stat and open.
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
 
+        var st = stat()
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size >= 0
+        else {
+            close(fd)
+            return nil
+        }
+
+        let fileSize = UInt64(st.st_size)
         var offset = currentOffset
         var didTruncate = false
         if fileSize < offset {
@@ -60,36 +78,86 @@ enum ScannerHelpers {
             offset = 0
             didTruncate = true
         }
-        guard fileSize > offset else { return didTruncate ? 0 : nil }
-
-        guard let handle = FileHandle(forReadingAtPath: path) else {
+        guard fileSize > offset else {
+            close(fd)
             return didTruncate ? 0 : nil
         }
+
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
+
+        let safeChunkSize = max(1, chunkSize)
+        let safeMaxLineBytes = max(1, maxLineBytes)
+        var consumedOffset = offset
 
         do {
             try handle.seek(toOffset: offset)
-            guard let chunk = try handle.readToEnd(), !chunk.isEmpty else {
-                return didTruncate ? 0 : nil
-            }
 
-            // Only advance offset through the last complete newline so partial lines
-            // are retried cleanly on the next tick.
-            guard let lastNewline = chunk.lastIndex(of: 0x0A) else {
-                return didTruncate ? 0 : nil
-            }
-            let consumedCount = chunk.distance(from: chunk.startIndex, to: lastNewline) + 1
-            let completeSlice = chunk.prefix(consumedCount)
+            var pending = Data()
+            var pendingByteCount: UInt64 = 0
+            var skippingOversizedLine = false
 
-            if let text = String(data: completeSlice, encoding: .utf8) {
-                for rawLine in text.split(separator: "\n", omittingEmptySubsequences: true) {
-                    onLine(String(rawLine))
+            while true {
+                guard let chunk = try handle.read(upToCount: safeChunkSize), !chunk.isEmpty else {
+                    break
+                }
+
+                var cursor = chunk.startIndex
+                while cursor < chunk.endIndex {
+                    if let nlIndex = chunk[cursor...].firstIndex(of: 0x0A) {
+                        let segment = chunk[cursor..<nlIndex]
+                        let segmentLen = UInt64(segment.count)
+
+                        if skippingOversizedLine {
+                            consumedOffset += pendingByteCount + segmentLen + 1
+                            pendingByteCount = 0
+                            skippingOversizedLine = false
+                        } else if pending.count + segment.count > safeMaxLineBytes {
+                            pending.removeAll(keepingCapacity: false)
+                            consumedOffset += pendingByteCount + segmentLen + 1
+                            pendingByteCount = 0
+                        } else {
+                            let lineData: Data
+                            if pending.isEmpty {
+                                lineData = Data(segment)
+                            } else {
+                                pending.append(contentsOf: segment)
+                                lineData = pending
+                                pending = Data()
+                            }
+                            consumedOffset += pendingByteCount + segmentLen + 1
+                            pendingByteCount = 0
+
+                            if !lineData.isEmpty, let line = String(data: lineData, encoding: .utf8) {
+                                onLine(line)
+                            }
+                        }
+                        cursor = chunk.index(after: nlIndex)
+                    } else {
+                        let remainder = chunk[cursor...]
+                        pendingByteCount += UInt64(remainder.count)
+                        if !skippingOversizedLine {
+                            if pending.count + remainder.count > safeMaxLineBytes {
+                                pending.removeAll(keepingCapacity: false)
+                                skippingOversizedLine = true
+                            } else {
+                                pending.append(contentsOf: remainder)
+                            }
+                        }
+                        break
+                    }
                 }
             }
 
-            return offset + UInt64(consumedCount)
+            if consumedOffset > offset {
+                return consumedOffset
+            }
+            return didTruncate ? 0 : nil
         } catch {
-            // File vanished or transiently unreadable; next scan retries.
+            // File vanished or transiently unreadable; preserve any complete lines already emitted.
+            if consumedOffset > offset {
+                return consumedOffset
+            }
             return didTruncate ? 0 : nil
         }
     }

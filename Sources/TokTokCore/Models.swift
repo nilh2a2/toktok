@@ -91,6 +91,7 @@ public enum TokSpeedFormatting {
     public static let refreshIntervalSeconds: TimeInterval = 15
     public static let recentFileMinutes: TimeInterval = 20
     public static let retainMs: Double = 17 * 60_000
+    public static let maxModelNameLength: Int = 128
 
     private static let trimEdgeCharacters = CharacterSet(charactersIn: " -_")
     private static let prefixReplacements: [(prefix: String, replacement: String)] = [
@@ -113,11 +114,52 @@ public enum TokSpeedFormatting {
         "\(formatRate(value)) t/s"
     }
 
+    /// Strips ANSI escape sequences, control characters, and bidirectional override characters
+    /// so external strings are safe for UI labels and terminal output.
+    public static func sanitizeDisplayText(_ raw: String, maxLength: Int? = nil) -> String {
+        let pretrimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !pretrimmed.isEmpty else { return "" }
+
+        // Only run ANSI CSI / OSC regexes when an ESC byte is actually present.
+        let withoutAnsi: String
+        if pretrimmed.contains("\u{1B}") {
+            withoutAnsi = pretrimmed
+                .replacing(/\u{1B}\[[0-9;?]*[ -\/]*[@-~]/, with: "")
+                .replacing(/\u{1B}\][^\u{07}\u{1B}]*(?:\u{07}|\u{1B}\\)/, with: "")
+        } else {
+            withoutAnsi = pretrimmed
+        }
+
+        var cleaned = String()
+        cleaned.reserveCapacity(min(withoutAnsi.count, maxLength ?? withoutAnsi.count))
+        for scalar in withoutAnsi.unicodeScalars {
+            let v = scalar.value
+            // Skip ASCII/C1 control characters and Unicode BiDi override/isolate controls.
+            if v < 0x20 || (v >= 0x7F && v <= 0x9F) ||
+               (v >= 0x202A && v <= 0x202E) || (v >= 0x2066 && v <= 0x2069)
+            {
+                continue
+            }
+            cleaned.unicodeScalars.append(scalar)
+        }
+
+        let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let maxLength, trimmed.count > maxLength {
+            return String(trimmed.prefix(maxLength))
+        }
+        return trimmed
+    }
+
+    /// Sanitizes and bounds a raw model identifier from logs or databases.
+    public static func sanitizeModelName(_ raw: String) -> String {
+        sanitizeDisplayText(raw, maxLength: maxModelNameLength)
+    }
+
     /// Compact model label for the top line of the menu bar item.
     /// Removes parenthetical qualifiers like "(High)" / "(Thinking)", provider prefixes,
     /// and trailing date stamps, keeping it crisp and legible in ~12 chars.
     public static func shortModelName(_ raw: String) -> String {
-        var name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var name = sanitizeModelName(raw)
         guard !name.isEmpty else { return "tok/s" }
 
         // Strip provider prefix like "anthropic/claude-sonnet-4"
@@ -152,7 +194,7 @@ public enum TokSpeedFormatting {
         name = name.trimmingCharacters(in: trimEdgeCharacters)
 
         if name.isEmpty {
-            return String(raw.prefix(12))
+            return String(sanitizeModelName(raw).prefix(12))
         }
 
         // Cap overly long names neatly without looking broken
@@ -210,7 +252,12 @@ public enum RateAggregator {
             var latestEnd: Double = 0
             for idx in 0..<windowCount {
                 if let bucket = perWindow[idx][model] {
-                    rates[idx] = bucket.dur > 0 ? (bucket.out * 1000.0) / bucket.dur : 0
+                    if bucket.dur > 0 {
+                        let rate = (bucket.out / bucket.dur) * 1000.0
+                        rates[idx] = rate.isFinite ? rate : nil
+                    } else {
+                        rates[idx] = 0
+                    }
                     latestEnd = max(latestEnd, bucket.end)
                 }
             }
@@ -220,7 +267,7 @@ public enum RateAggregator {
                     model: model,
                     rates: rates,
                     lastEndMs: latestEnd,
-                    totalTokens15m: Int((bucket15m?.out ?? 0).rounded()),
+                    totalTokens15m: clampToNonNegativeInt((bucket15m?.out ?? 0).rounded()),
                     requestCount15m: bucket15m?.count ?? 0
                 )
             )
@@ -232,5 +279,16 @@ public enum RateAggregator {
             }
             return lhs.totalTokens15m > rhs.totalTokens15m
         }
+    }
+
+    private static func clampToNonNegativeInt(_ value: Double) -> Int {
+        guard value.isFinite, value > 0 else { return 0 }
+        // Double(Int.max) rounds up to 2^63, which cannot be represented as Int;
+        // compare against nextDown so Int(value) can never trap.
+        let maxSafe = Double(Int.max).nextDown
+        if value >= maxSafe {
+            return Int.max
+        }
+        return Int(value)
     }
 }

@@ -164,7 +164,7 @@ public enum ProtobufReader {
     /// Scans the tail bytes of a large `gen_metadata` blob for the last complete
     /// length-delimited text field matching `number` (for field numbers 16..2047).
     public static func tailText(_ data: Data, field number: Int) -> String {
-        guard data.count >= 3 else { return "" }
+        guard (16...2047).contains(number), data.count >= 3 else { return "" }
         let key = number * 8 + 2
         let first = UInt8((key & 0x7f) | 0x80)
         let second = UInt8(key >> 7)

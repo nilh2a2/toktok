@@ -3,7 +3,7 @@ import SwiftUI
 import TokTokCore
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem!
     private let statusBarView = StatusBarView()
     private var popover: NSPopover!
@@ -22,9 +22,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         pollTask?.cancel()
-        if let eventMonitor {
-            NSEvent.removeMonitor(eventMonitor)
-        }
+        stopEventMonitor()
     }
 
     private func setupStatusItem() {
@@ -55,22 +53,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let pop = NSPopover()
         pop.behavior = .transient
         pop.animates = true
+        pop.delegate = self
         pop.contentViewController = hostingController
         self.popover = pop
+    }
 
+    private func startEventMonitor() {
+        guard eventMonitor == nil else { return }
         eventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             guard let self, self.popover.isShown else { return }
             self.popover.performClose(nil)
         }
     }
 
+    private func stopEventMonitor() {
+        if let eventMonitor {
+            NSEvent.removeMonitor(eventMonitor)
+            self.eventMonitor = nil
+        }
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        stopEventMonitor()
+    }
+
     @objc private func togglePopover(_ sender: AnyObject?) {
         guard let button = statusItem.button else { return }
         if popover.isShown {
             popover.performClose(sender)
+            stopEventMonitor()
         } else {
             launchAtLogin.refresh()
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            startEventMonitor()
             NSApp.activate(ignoringOtherApps: true)
             Task { await refreshOnce() }
         }

@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import Testing
 @testable import TokTokCore
 
@@ -241,5 +242,195 @@ struct TokTokCoreTests {
         let sample = PiScanner.parseLine(line, path: "p")
         #expect(sample != nil)
         #expect(sample?.startMs == basic)
+    }
+
+    @Test("RateAggregator clamps overflowing token counts without crashing")
+    func rateAggregatorOverflowSafety() {
+        let nowMs = 1_700_000_000_000.0
+        let samples: [TokenSample] = [
+            TokenSample(startMs: nowMs - 5_000, durationMs: 1_000, outputTokens: Double(UInt64.max), model: "huge-u64", path: "p", source: .antigravity),
+            TokenSample(startMs: nowMs - 4_000, durationMs: 1_000, outputTokens: 1e308, model: "huge-inf", path: "p", source: .pi),
+            TokenSample(startMs: nowMs - 3_000, durationMs: 1_000, outputTokens: 1e308, model: "huge-inf", path: "p", source: .pi)
+        ]
+
+        let rows = RateAggregator.combine(samples: samples, nowMs: nowMs)
+        #expect(rows.count == 2)
+        let u64Row = rows.first { $0.model == "huge-u64" }
+        let infRow = rows.first { $0.model == "huge-inf" }
+        #expect(u64Row?.totalTokens15m == Int.max)
+        #expect(infRow?.totalTokens15m == 0)
+        #expect(infRow?.rate1m == nil)
+    }
+
+    @Test("ProtobufReader.tailText rejects out-of-range field numbers safely")
+    func protobufTailTextBounds() {
+        let data = Data([0xaa, 0x01, 0x05, 0x6d, 0x6f, 0x64, 0x65, 0x6c])
+        #expect(ProtobufReader.tailText(data, field: -1) == "")
+        #expect(ProtobufReader.tailText(data, field: 0) == "")
+        #expect(ProtobufReader.tailText(data, field: 15) == "")
+        #expect(ProtobufReader.tailText(data, field: 2048) == "")
+        #expect(ProtobufReader.tailText(data, field: 100_000) == "")
+    }
+
+    @Test("Model and display text sanitization strips ANSI escapes, control chars, and caps length")
+    func sanitizationStripsControlAndCapsLength() {
+        let dirty = "\u{1B}[31mclaude-sonnet-4\u{1B}[0m\u{0007}\n\u{202E}spoof"
+        let clean = TokSpeedFormatting.sanitizeModelName(dirty)
+        #expect(clean == "claude-sonnet-4spoof")
+        #expect(!clean.contains("\u{1B}"))
+        #expect(!clean.contains("\n"))
+
+        let overlyLong = String(repeating: "a", count: 500)
+        #expect(TokSpeedFormatting.sanitizeModelName(overlyLong).count == TokSpeedFormatting.maxModelNameLength)
+        #expect(TokSpeedFormatting.shortModelName(String(repeating: " ", count: 10_000) + "gpt-5") == "gpt-5")
+    }
+
+    @Test("ScannerHelpers.readCompleteLines streams chunks, skips oversized/invalid lines, and rejects symlinks")
+    func readCompleteLinesChunkedAndHardened() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("toktok-chunk-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let file = tmp.appendingPathComponent("stream.jsonl")
+        var content = Data()
+        content.append(Data("line-one\n".utf8))
+        content.append(Data(repeating: 0x41, count: 120)) // oversized (> 64 bytes)
+        content.append(Data("\n".utf8))
+        content.append(Data([0xff, 0xfe, 0x0a])) // invalid UTF-8 line
+        content.append(Data("line-two\npartial-line".utf8))
+        try content.write(to: file)
+
+        var lines: [String] = []
+        let nextOffset = ScannerHelpers.readCompleteLines(
+            atPath: file.path,
+            from: 0,
+            chunkSize: 16,
+            maxLineBytes: 64,
+            onTruncate: { Issue.record("Unexpected truncate") },
+            onLine: { lines.append($0) }
+        )
+
+        #expect(lines == ["line-one", "line-two"])
+        let expectedOffset = UInt64(content.count - "partial-line".utf8.count)
+        #expect(nextOffset == expectedOffset)
+
+        // Append newline to finish partial-line and verify incremental resume
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data("\n".utf8))
+        try handle.close()
+
+        var secondPass: [String] = []
+        let finalOffset = ScannerHelpers.readCompleteLines(
+            atPath: file.path,
+            from: expectedOffset,
+            chunkSize: 16,
+            maxLineBytes: 64,
+            onTruncate: { Issue.record("Unexpected truncate") },
+            onLine: { secondPass.append($0) }
+        )
+        #expect(secondPass == ["partial-line"])
+        #expect(finalOffset == UInt64(content.count + 1))
+
+        // Symlink must be rejected
+        let symlink = tmp.appendingPathComponent("link.jsonl")
+        try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: file)
+        let linkOffset = ScannerHelpers.readCompleteLines(
+            atPath: symlink.path,
+            from: 0,
+            onTruncate: {},
+            onLine: { _ in Issue.record("Symlink should not be read") }
+        )
+        #expect(linkOffset == nil)
+    }
+
+    @Test("CommandCodeScanner bounds recordTimesMs cache size")
+    func commandCodePrunesRecordTimes() {
+        let nowMs = 1_700_000_000_000.0
+        var map: [String: Double] = [:]
+        for i in 0..<20 {
+            map["id-\(i)"] = nowMs - Double(i) * 1_000
+        }
+        CommandCodeScanner.pruneRecordTimes(&map, nowMs: nowMs, maxEntries: 10)
+        #expect(map.count <= 10)
+        #expect(map["id-0"] != nil)
+    }
+
+    @Test("AntigravityScanner reads SQLite strictly read-only and skips symlinked databases")
+    func antigravityReadOnlyAndSymlinkGuard() async throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("toktok-agy-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let now = Date()
+        let nowSec = UInt64(now.timeIntervalSince1970)
+
+        // Create a valid SQLite database outside the scan directory for symlink testing,
+        // and another inside the scan directory for direct read-only testing.
+        let realDB = tmp.appendingPathComponent("valid.db")
+        let externalDir = tmp.appendingPathComponent("outside", isDirectory: true)
+        try FileManager.default.createDirectory(at: externalDir, withIntermediateDirectories: true)
+        let externalDB = externalDir.appendingPathComponent("target.db")
+
+        func populateDB(at url: URL, model: String, tokens: UInt64) throws {
+            var db: OpaquePointer?
+            #expect(sqlite3_open(url.path, &db) == SQLITE_OK)
+            defer { if let db { sqlite3_close(db) } }
+
+            let schema = """
+                CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB);
+                CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+                """
+            #expect(sqlite3_exec(db, schema, nil, nil, nil) == SQLITE_OK)
+
+            var usage = Data()
+            usage.append(encodeVarintField(3, tokens))
+            let start = encodeTimestamp(seconds: nowSec - 10, nanos: 0)
+            let end = encodeTimestamp(seconds: nowSec - 5, nanos: 0)
+            var meta = Data()
+            meta.append(encodeBytesField(1, start))
+            meta.append(encodeBytesField(8, end))
+            meta.append(encodeBytesField(9, usage))
+
+            var stmt: OpaquePointer?
+            #expect(sqlite3_prepare_v2(db, "INSERT INTO steps (idx, step_type, metadata) VALUES (1, 15, ?);", -1, &stmt, nil) == SQLITE_OK)
+            meta.withUnsafeBytes { buf in
+                _ = sqlite3_bind_blob(stmt, 1, buf.baseAddress, Int32(buf.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+            }
+            #expect(sqlite3_step(stmt) == SQLITE_DONE)
+            sqlite3_finalize(stmt)
+
+            let inner = encodeBytesField(21, Data(model.utf8))
+            let genData = encodeBytesField(1, inner)
+            var genStmt: OpaquePointer?
+            #expect(sqlite3_prepare_v2(db, "INSERT INTO gen_metadata (idx, data) VALUES (1, ?);", -1, &genStmt, nil) == SQLITE_OK)
+            genData.withUnsafeBytes { buf in
+                _ = sqlite3_bind_blob(genStmt, 1, buf.baseAddress, Int32(buf.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+            }
+            #expect(sqlite3_step(genStmt) == SQLITE_DONE)
+            sqlite3_finalize(genStmt)
+        }
+
+        try populateDB(at: realDB, model: "Gemini 3 Pro\u{1B}[31m", tokens: 500)
+        try populateDB(at: externalDB, model: "escaped-symlink-model", tokens: 999)
+
+        // Create a symlinked .db alongside a regular recent -wal file to test the symlink guard
+        let symlinkDB = tmp.appendingPathComponent("sneaky.db")
+        try FileManager.default.createSymbolicLink(at: symlinkDB, withDestinationURL: externalDB)
+        let fakeWal = tmp.appendingPathComponent("sneaky.db-wal")
+        try Data("wal".utf8).write(to: fakeWal)
+
+        let scanner = AntigravityScanner(rootURL: tmp)
+        let result = await scanner.scan(now: now)
+        #expect(result.error == nil)
+        #expect(result.samples.count == 1)
+        #expect(result.samples[0].model == "Gemini 3 Pro")
+        #expect(result.samples[0].outputTokens == 500)
+
+        // Verify no -wal or -shm files were created for the idle realDB
+        #expect(!FileManager.default.fileExists(atPath: realDB.path + "-wal"))
+        #expect(!FileManager.default.fileExists(atPath: realDB.path + "-shm"))
     }
 }

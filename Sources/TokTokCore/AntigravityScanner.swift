@@ -18,6 +18,10 @@ public actor AntigravityScanner {
         let message: String
     }
 
+    private static let maxStepsPerQuery: Int64 = 2000
+    private static let maxMetadataBytes: Int64 = 1_048_576
+    private static let maxGenSliceBytes: Int = 4096
+
     private static let ignorableErrorSubstrings = [
         "no such file",
         "not found",
@@ -53,12 +57,14 @@ public actor AntigravityScanner {
             options: [.skipsHiddenFiles]
         ) {
             for url in contents where url.pathExtension == "db" {
-                let dbDate = modificationDate(of: url)
+                // Require the main .db entry itself to be a regular file (reject symlinks/directories)
+                // before inspecting any companion -wal file mtime.
+                guard let dbDate = modificationDate(of: url) else { continue }
                 // Also check the companion -wal file mtime, because WAL-mode writes update
                 // the -wal file before checkpointing back into the main .db file.
                 let walDate = modificationDate(of: URL(fileURLWithPath: url.path + "-wal"))
-                let latest = [dbDate, walDate].compactMap { $0 }.max()
-                guard let latest, latest >= cutoff else { continue }
+                let latest = walDate.map { max(dbDate, $0) } ?? dbDate
+                guard latest >= cutoff else { continue }
                 recentPaths.append(url.path)
             }
         }
@@ -88,8 +94,9 @@ public actor AntigravityScanner {
         var cache = caches[path] ?? FileCache()
         switch queryDatabase(atPath: path, afterStep: cache.lastStepIndex) {
         case let .success(rows):
-            if !rows.model.isEmpty {
-                cache.model = rows.model
+            let sanitizedModel = TokSpeedFormatting.sanitizeModelName(rows.model)
+            if !sanitizedModel.isEmpty {
+                cache.model = sanitizedModel
             }
             let modelName = cache.model.isEmpty ? "gemini" : cache.model
             for step in rows.steps {
@@ -110,32 +117,24 @@ public actor AntigravityScanner {
             caches[path] = cache
             return nil
         case let .failure(error):
-            return shouldReportError(error.message) ? error.message : nil
+            return shouldReportError(error.message)
+                ? TokSpeedFormatting.sanitizeDisplayText(error.message, maxLength: 256)
+                : nil
         }
     }
 
     private func queryDatabase(atPath path: String, afterStep: Int) -> Result<QueryOutput, SQLiteError> {
         // Attempt 1: standard read-only (sees live WAL changes when -shm exists without creating files).
         // Attempt 2: immutable URI read-only (reads idle DBs without touching disk or creating -wal/-shm).
-        // Attempt 3: read-write without CREATE flag, only if the file exists and is non-empty.
+        // Strictly read-only: never fall back to SQLITE_OPEN_READWRITE so we cannot modify live DBs.
         let encoded = encodeSQLiteURIPath(path)
-        let attempts: [(target: String, flags: Int32, requireExistingNonEmpty: Bool)] = [
-            (path, SQLITE_OPEN_READONLY, false),
-            ("file:\(encoded)?immutable=1", SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, false),
-            (path, SQLITE_OPEN_READWRITE, true)
+        let attempts: [(target: String, flags: Int32)] = [
+            (path, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW),
+            ("file:\(encoded)?immutable=1", SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOFOLLOW)
         ]
 
         var lastMessage = ""
         for attempt in attempts {
-            if attempt.requireExistingNonEmpty {
-                guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
-                      let size = attrs[.size] as? UInt64,
-                      size > 0
-                else {
-                    return .failure(SQLiteError(message: ""))
-                }
-            }
-
             var db: OpaquePointer?
             let openCode = sqlite3_open_v2(attempt.target, &db, attempt.flags, nil)
             defer {
@@ -149,6 +148,8 @@ public actor AntigravityScanner {
             }
 
             sqlite3_busy_timeout(db, 2000)
+            sqlite3_exec(db, "PRAGMA query_only = ON;", nil, nil, nil)
+            sqlite3_exec(db, "PRAGMA trusted_schema = OFF;", nil, nil, nil)
 
             do {
                 return .success(try executeQueries(on: db, afterStep: afterStep))
@@ -167,8 +168,14 @@ public actor AntigravityScanner {
         var steps: [(index: Int, metadata: Data)] = []
         var model = ""
 
-        // 1. Fetch new planning steps (step_type = 15)
-        let stepSQL = "SELECT idx, metadata FROM steps WHERE step_type = 15 AND idx > ? ORDER BY idx ASC;"
+        // 1. Fetch new planning steps (step_type = 15) with bounded row count and blob size
+        let stepSQL = """
+            SELECT idx, metadata
+            FROM steps
+            WHERE step_type = 15 AND idx > ? AND length(metadata) <= ?
+            ORDER BY idx ASC
+            LIMIT ?;
+            """
         var stepStmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, stepSQL, -1, &stepStmt, nil) == SQLITE_OK, let stepStmt else {
             throw SQLiteError(message: String(cString: sqlite3_errmsg(db)))
@@ -176,11 +183,13 @@ public actor AntigravityScanner {
         defer { sqlite3_finalize(stepStmt) }
 
         sqlite3_bind_int64(stepStmt, 1, Int64(afterStep))
+        sqlite3_bind_int64(stepStmt, 2, Self.maxMetadataBytes)
+        sqlite3_bind_int64(stepStmt, 3, Self.maxStepsPerQuery)
         while true {
             let rc = sqlite3_step(stepStmt)
             if rc == SQLITE_ROW {
                 let idx = Int(sqlite3_column_int64(stepStmt, 0))
-                if let data = columnData(stepStmt, index: 1) {
+                if let data = columnData(stepStmt, index: 1, maxBytes: Int(Self.maxMetadataBytes)) {
                     steps.append((index: idx, metadata: data))
                 }
             } else if rc == SQLITE_DONE {
@@ -201,8 +210,8 @@ public actor AntigravityScanner {
         if sqlite3_prepare_v2(db, genSQL, -1, &genStmt, nil) == SQLITE_OK, let genStmt {
             defer { sqlite3_finalize(genStmt) }
             if sqlite3_step(genStmt) == SQLITE_ROW {
-                let head = columnData(genStmt, index: 0) ?? Data()
-                let tail = columnData(genStmt, index: 1) ?? Data()
+                let head = columnData(genStmt, index: 0, maxBytes: Self.maxGenSliceBytes) ?? Data()
+                let tail = columnData(genStmt, index: 1, maxBytes: Self.maxGenSliceBytes) ?? Data()
                 model = ProtobufReader.parseGenModel(head: head, tail: tail)
             }
         }
@@ -210,9 +219,9 @@ public actor AntigravityScanner {
         return QueryOutput(steps: steps, model: model)
     }
 
-    private func columnData(_ stmt: OpaquePointer, index: Int32) -> Data? {
+    private func columnData(_ stmt: OpaquePointer, index: Int32, maxBytes: Int) -> Data? {
         let count = Int(sqlite3_column_bytes(stmt, index))
-        guard count > 0, let ptr = sqlite3_column_blob(stmt, index) else { return nil }
+        guard count > 0, count <= maxBytes, let ptr = sqlite3_column_blob(stmt, index) else { return nil }
         return Data(bytes: ptr, count: count)
     }
 

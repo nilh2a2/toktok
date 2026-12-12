@@ -13,6 +13,9 @@ public actor CommandCodeScanner {
         var recordTimesMs: [String: Double] = [:]
     }
 
+    private static let maxRecordTimesPerFile = 4096
+    private static let recordTimeRetainMs: Double = 60 * 60_000
+
     private let rootURL: URL
     private var samples: [TokenSample] = []
     private var files: [String: FileState] = [:]
@@ -38,15 +41,16 @@ public actor CommandCodeScanner {
         let recentSet = Set(recentPaths)
         files = files.filter { recentSet.contains($0.key) }
 
+        let nowMs = now.timeIntervalSince1970 * 1000.0
         for path in recentPaths {
-            readFile(atPath: path)
+            readFile(atPath: path, nowMs: nowMs)
         }
 
-        ScannerHelpers.pruneSamples(&samples, nowMs: now.timeIntervalSince1970 * 1000.0)
+        ScannerHelpers.pruneSamples(&samples, nowMs: nowMs)
         return (samples, nil)
     }
 
-    private func readFile(atPath path: String) {
+    private func readFile(atPath path: String, nowMs: Double) {
         var state = files[path] ?? FileState()
         if let newOffset = ScannerHelpers.readCompleteLines(
             atPath: path,
@@ -62,8 +66,23 @@ public actor CommandCodeScanner {
             }
         ) {
             state.offset = newOffset
+            Self.pruneRecordTimes(&state.recordTimesMs, nowMs: nowMs, maxEntries: Self.maxRecordTimesPerFile)
             files[path] = state
         }
+    }
+
+    static func pruneRecordTimes(
+        _ recordTimesMs: inout [String: Double],
+        nowMs: Double,
+        maxEntries: Int = maxRecordTimesPerFile
+    ) {
+        guard recordTimesMs.count > maxEntries else { return }
+        let cutoff = nowMs - recordTimeRetainMs
+        recordTimesMs = recordTimesMs.filter { $0.value >= cutoff }
+        guard recordTimesMs.count > maxEntries else { return }
+        let keepCount = max(1, maxEntries / 2)
+        let newest = recordTimesMs.sorted { $0.value > $1.value }.prefix(keepCount)
+        recordTimesMs = Dictionary(uniqueKeysWithValues: newest.map { ($0.key, $0.value) })
     }
 
     private func processLine(_ line: String, path: String, state: inout FileState) -> TokenSample? {
@@ -102,7 +121,9 @@ public actor CommandCodeScanner {
               !ScannerHelpers.isStalledSample(durationMs: durationMs, outputTokens: outputTokens)
         else { return nil }
 
-        let model = ScannerHelpers.nonEmptyString(json["model"]) ?? "cmd"
+        let rawModel = ScannerHelpers.nonEmptyString(json["model"]) ?? "cmd"
+        let sanitizedModel = TokSpeedFormatting.sanitizeModelName(rawModel)
+        let model = sanitizedModel.isEmpty ? "cmd" : sanitizedModel
         return TokenSample(
             startMs: startMs,
             durationMs: durationMs,
