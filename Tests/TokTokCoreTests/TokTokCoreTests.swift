@@ -173,6 +173,8 @@ struct TokTokCoreTests {
         #expect(TokSpeedFormatting.shortModelName("deepseek/deepseek-v4-flash") == "ds-v4-flash")
         #expect(TokSpeedFormatting.shortModelName("Gemini 3 Pro (High)") == "Gemini 3 Pro")
         #expect(TokSpeedFormatting.shortModelName("gpt-5-preview") == "gpt-5")
+        #expect(TokSpeedFormatting.shortModelName("") == "—")
+        #expect(TokSpeedFormatting.shortModelName("   ") == "—")
     }
 
     @Test("CommandCodeScanner reads user and tool turns incrementally")

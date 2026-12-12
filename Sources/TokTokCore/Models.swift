@@ -160,7 +160,7 @@ public enum TokSpeedFormatting {
     /// and trailing date stamps, keeping it crisp and legible in ~12 chars.
     public static func shortModelName(_ raw: String) -> String {
         var name = sanitizeModelName(raw)
-        guard !name.isEmpty else { return "tok/s" }
+        guard !name.isEmpty else { return "—" }
 
         // Strip provider prefix like "anthropic/claude-sonnet-4"
         if let slash = name.lastIndex(of: "/") {
