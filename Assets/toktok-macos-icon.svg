@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-labelledby="title">
+  <title id="title">TokTok macOS App Icon</title>
+  <defs>
+    <linearGradient id="bg" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#242429"/>
+      <stop offset="100%" stop-color="#131316"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <rect x="102" y="102" width="820" height="820" rx="183" fill="none" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="4"/>
+  <g id="symbol" transform="translate(207.36, 199.36) scale(2.38)">
+    <path fill="#FFFFFF" d="M90.77 42 L160.33 42 L145.9 67 L109.95 67 L74.58 199 L181.42 199 L173.09 167.91 L190.77 137.29 L214 224 L42 224 Z"/>
+    <path fill="#FF4F17" d="M118.04 160.25 L192.04 32.08 A11.5 11.5 0 0 1 211.96 43.58 L137.96 171.75 A11.5 11.5 0 0 1 118.04 160.25 Z"/>
+    <circle fill="#FF4F17" cx="182" cy="72.47" r="20.5"/>
+  </g>
+</svg>
