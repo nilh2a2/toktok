@@ -44,12 +44,10 @@ struct PopoverView: View {
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(.secondary)
             Spacer(minLength: 8)
-            Text("1m")
-                .frame(width: colWidth, alignment: .trailing)
-            Text("5m")
-                .frame(width: colWidth, alignment: .trailing)
-            Text("15m")
-                .frame(width: colWidth, alignment: .trailing)
+            ForEach(["1m", "5m", "15m"], id: \.self) { label in
+                Text(label)
+                    .frame(width: colWidth, alignment: .trailing)
+            }
         }
         .font(.system(size: 11, weight: .medium).monospacedDigit())
         .foregroundStyle(.secondary)
@@ -74,15 +72,13 @@ struct PopoverView: View {
                 ForEach(rows) { row in
                     modelRow(row)
                 }
-                if !errors.isEmpty {
-                    ForEach(errors, id: \.self) { message in
-                        Text(message)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 4)
-                    }
+                ForEach(errors, id: \.self) { message in
+                    Text(message)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 4)
                 }
             }
         }
@@ -156,9 +152,7 @@ struct PopoverView: View {
 
             Spacer()
 
-            Button("Quit") {
-                onQuit()
-            }
+            Button("Quit", action: onQuit)
             .buttonStyle(.plain)
             .font(.system(size: 11.5, weight: .medium))
             .foregroundStyle(.secondary)

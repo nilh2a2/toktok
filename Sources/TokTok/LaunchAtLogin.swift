@@ -14,15 +14,12 @@ final class LaunchAtLoginController: ObservableObject {
     }
 
     func setEnabled(_ enabled: Bool) {
+        let service = SMAppService.mainApp
         do {
-            if enabled {
-                if SMAppService.mainApp.status != .enabled {
-                    try SMAppService.mainApp.register()
-                }
-            } else {
-                if SMAppService.mainApp.status == .enabled {
-                    try SMAppService.mainApp.unregister()
-                }
+            if enabled, service.status != .enabled {
+                try service.register()
+            } else if !enabled, service.status == .enabled {
+                try service.unregister()
             }
         } catch {
             // Silently reconcile with actual system state if unsigned/outside Applications.

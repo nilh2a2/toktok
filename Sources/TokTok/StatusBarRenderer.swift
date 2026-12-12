@@ -2,7 +2,7 @@ import AppKit
 import TokTokCore
 
 /// Surge-style two-line, strictly right-aligned native menu bar view.
-/// Draws directly with `.labelColor` at 100% opacity so glyphs stay razor-sharp
+/// Draws directly with 100% pure white/black foreground so glyphs stay razor-sharp
 /// and match neighboring macOS menu bar indicators pixel-for-pixel.
 @MainActor
 final class StatusBarView: NSView {
@@ -10,6 +10,13 @@ final class StatusBarView: NSView {
     private static let minContentWidth: CGFloat = 46
     private static let maxContentWidth: CGFloat = 86
     private static let linePitch: CGFloat = 9.0
+
+    private static let paragraphStyle: NSParagraphStyle = {
+        let style = NSMutableParagraphStyle()
+        style.alignment = .right
+        style.lineBreakMode = .byTruncatingTail
+        return style
+    }()
 
     private let topFont = NSFont.systemFont(ofSize: 9.0, weight: .medium)
     private let bottomFont = NSFont.monospacedDigitSystemFont(ofSize: 9.0, weight: .medium)
@@ -71,36 +78,27 @@ final class StatusBarView: NSView {
         let firstCapTop = midY - blockHeight / 2.0
         let secondCapTop = firstCapTop + Self.linePitch
 
-        let topInset = topFont.ascender - topFont.capHeight
-        let bottomInset = bottomFont.ascender - bottomFont.capHeight
+        attributed(topText, font: topFont).draw(in: lineRect(capTop: firstCapTop, font: topFont, width: drawWidth))
+        attributed(bottomText, font: bottomFont).draw(in: lineRect(capTop: secondCapTop, font: bottomFont, width: drawWidth))
+    }
 
-        let topRect = NSRect(
+    private func lineRect(capTop: CGFloat, font: NSFont, width: CGFloat) -> NSRect {
+        let inset = font.ascender - font.capHeight
+        return NSRect(
             x: Self.horizontalPadding,
-            y: round((firstCapTop - topInset) * 2) / 2,
-            width: drawWidth,
-            height: ceil(topFont.ascender - topFont.descender + 2)
+            y: round((capTop - inset) * 2) / 2,
+            width: width,
+            height: ceil(font.ascender - font.descender + 2)
         )
-        let bottomRect = NSRect(
-            x: Self.horizontalPadding,
-            y: round((secondCapTop - bottomInset) * 2) / 2,
-            width: drawWidth,
-            height: ceil(bottomFont.ascender - bottomFont.descender + 2)
-        )
-
-        attributed(topText, font: topFont).draw(in: topRect)
-        attributed(bottomText, font: bottomFont).draw(in: bottomRect)
     }
 
     private func attributed(_ text: String, font: NSFont) -> NSAttributedString {
-        let style = NSMutableParagraphStyle()
-        style.alignment = .right
-        style.lineBreakMode = .byTruncatingTail
-        return NSAttributedString(
+        NSAttributedString(
             string: text,
             attributes: [
                 .font: font,
                 .foregroundColor: foregroundColor,
-                .paragraphStyle: style
+                .paragraphStyle: Self.paragraphStyle
             ]
         )
     }

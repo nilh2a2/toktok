@@ -92,8 +92,15 @@ public enum TokSpeedFormatting {
     public static let recentFileMinutes: TimeInterval = 20
     public static let retainMs: Double = 17 * 60_000
 
-    /// Format tok/s matching tokspeed.mjs precision:
-    /// >= 100 -> integer, >= 10 -> 1 decimal, > 0 -> 2 decimals, else "—".
+    private static let trimEdgeCharacters = CharacterSet(charactersIn: " -_")
+    private static let prefixReplacements: [(prefix: String, replacement: String)] = [
+        ("claude-", ""),
+        ("claude ", ""),
+        ("deepseek-", "ds-"),
+        ("deepseek ", "ds ")
+    ]
+
+    /// Format tok/s precision: >= 100 -> integer, >= 10 -> 1 decimal, > 0 -> 2 decimals, else "—".
     public static func formatRate(_ value: Double?) -> String {
         guard let n = value, n.isFinite, n > 0 else { return "—" }
         if n >= 100 { return String(format: "%.0f", n) }
@@ -101,13 +108,12 @@ public enum TokSpeedFormatting {
         return String(format: "%.2f", n)
     }
 
-    /// Format top line for the Surge-style two-line menu bar item.
+    /// Format the rate (bottom) line for the two-line menu bar item.
     public static func formatMenuBarRate(_ value: Double?) -> String {
-        let num = formatRate(value)
-        return "\(num) t/s"
+        "\(formatRate(value)) t/s"
     }
 
-    /// Compact model label for the second line of the menu bar item.
+    /// Compact model label for the top line of the menu bar item.
     /// Removes parenthetical qualifiers like "(High)" / "(Thinking)", provider prefixes,
     /// and trailing date stamps, keeping it crisp and legible in ~12 chars.
     public static func shortModelName(_ raw: String) -> String {
@@ -123,17 +129,12 @@ public enum TokSpeedFormatting {
         }
 
         // Strip parenthetical suffixes like " (High)", " (Thinking)"
-        name = name.replacingOccurrences(
-            of: #"\s*\([^)]*\)"#,
-            with: "",
-            options: .regularExpression
-        )
+        name = name.replacing(/\s*\([^)]*\)/, with: "")
 
         // Strip trailing date/version stamps like -20250514, -2025-05-14, @20250514
-        name = name.replacingOccurrences(
-            of: #"[-@](?:20\d{2}-?\d{2}-?\d{2}|preview(?:-\d{2}-\d{2})?|latest|exp)$"#,
-            with: "",
-            options: [.regularExpression, .caseInsensitive]
+        name = name.replacing(
+            /(?i)[-@](?:20\d{2}-?\d{2}-?\d{2}|preview(?:-\d{2}-\d{2})?|latest|exp)$/,
+            with: ""
         )
 
         name = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -141,22 +142,17 @@ public enum TokSpeedFormatting {
         // Trim redundant prefixes when still descriptive (e.g. "sonnet-4", "Opus 4.6", "ds-v4-flash")
         if name.count > 12 {
             let lowered = name.lowercased()
-            if lowered.hasPrefix("claude-") {
-                name = String(name.dropFirst(7))
-            } else if lowered.hasPrefix("claude ") {
-                name = String(name.dropFirst(7))
-            } else if lowered.hasPrefix("deepseek-") {
-                name = "ds-" + String(name.dropFirst(9))
-            } else if lowered.hasPrefix("deepseek ") {
-                name = "ds " + String(name.dropFirst(9))
+            for rule in prefixReplacements where lowered.hasPrefix(rule.prefix) {
+                name = rule.replacement + name.dropFirst(rule.prefix.count)
+                break
             }
         }
 
         // Clean up any leftover leading/trailing punctuation
-        name = name.trimmingCharacters(in: CharacterSet(charactersIn: " -_"))
+        name = name.trimmingCharacters(in: trimEdgeCharacters)
 
         if name.isEmpty {
-            return raw.prefix(12).description
+            return String(raw.prefix(12))
         }
 
         // Cap overly long names neatly without looking broken
@@ -181,6 +177,13 @@ public enum RateAggregator {
         var dur: Double = 0
         var end: Double = 0
         var count: Int = 0
+
+        mutating func add(_ sample: TokenSample, endMs: Double) {
+            out += sample.outputTokens
+            dur += sample.durationMs
+            end = max(end, endMs)
+            count += 1
+        }
     }
 
     public static func combine(samples: [TokenSample], nowMs: Double) -> [ModelRateRow] {
@@ -189,14 +192,8 @@ public enum RateAggregator {
 
         for sample in samples {
             let end = sample.endMs
-            for (idx, windowMs) in TokSpeedFormatting.windowsMs.enumerated() {
-                if end < nowMs - windowMs { continue }
-                var bucket = perWindow[idx][sample.model] ?? Bucket()
-                bucket.out += sample.outputTokens
-                bucket.dur += sample.durationMs
-                bucket.end = max(bucket.end, end)
-                bucket.count += 1
-                perWindow[idx][sample.model] = bucket
+            for (idx, windowMs) in TokSpeedFormatting.windowsMs.enumerated() where end >= nowMs - windowMs {
+                perWindow[idx][sample.model, default: Bucket()].add(sample, endMs: end)
             }
         }
 

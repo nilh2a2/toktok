@@ -55,8 +55,9 @@ public enum ProtobufReader {
                 guard let len = readVarint(data, from: idx) else { return result }
                 idx = len.nextIndex
                 let length = Int(min(len.value, UInt64(Int.max)))
-                let end = idx + length
-                let clampedEnd = min(end, count)
+                let (end, overflow) = idx.addingReportingOverflow(length)
+                let whole = !overflow && end <= count
+                let clampedEnd = whole ? end : count
                 let slice: Data
                 if idx <= clampedEnd {
                     let s = data.startIndex + idx
@@ -65,7 +66,8 @@ public enum ProtobufReader {
                 } else {
                     slice = Data()
                 }
-                result.append(Field(number: number, value: .bytes(slice, whole: end <= count)))
+                result.append(Field(number: number, value: .bytes(slice, whole: whole)))
+                if !whole { return result }
                 idx = end
             case 5:
                 idx += 4
@@ -89,7 +91,6 @@ public enum ProtobufReader {
     }
 
     /// Reads the varint value for a specific field number.
-    /// (Fixes the missing `n == number` bug from the original JS script.)
     public static func varintField(_ data: Data, field number: Int) -> Double {
         for field in fields(in: data) where field.number == number {
             if case let .varint(v) = field.value {
@@ -114,27 +115,49 @@ public enum ProtobufReader {
     /// Reads a `{seconds (1), nanos (2)}` protobuf Timestamp as milliseconds.
     public static func timestampMs(_ data: Data?) -> Double {
         guard let data else { return 0 }
-        let seconds = varintField(data, field: 1)
-        let nanos = varintField(data, field: 2)
-        return seconds * 1000.0 + nanos / 1_000_000.0
+        var seconds: Double?
+        var nanos: Double?
+        for field in fields(in: data) {
+            guard case let .varint(v) = field.value else { continue }
+            if field.number == 1, seconds == nil {
+                seconds = Double(v)
+            } else if field.number == 2, nanos == nil {
+                nanos = Double(v)
+            }
+            if seconds != nil, nanos != nil { break }
+        }
+        return (seconds ?? 0) * 1000.0 + (nanos ?? 0) / 1_000_000.0
     }
 
     /// Parses a planning step's `metadata` blob into `(startMs, durationMs, outputTokens)`.
     public static func parseStepSample(_ metadata: Data) -> (startMs: Double, durationMs: Double, outputTokens: Double)? {
-        let started = timestampMs(submessage(metadata, field: 1))
-        let ended = max(
-            timestampMs(submessage(metadata, field: 8)),
-            timestampMs(submessage(metadata, field: 7))
-        )
-        guard let usage = submessage(metadata, field: 9) else { return nil }
+        var startData: Data?
+        var end7Data: Data?
+        var end8Data: Data?
+        var usageData: Data?
+
+        for field in fields(in: metadata) {
+            guard case let .bytes(bytes, _) = field.value else { continue }
+            switch field.number {
+            case 1 where startData == nil: startData = bytes
+            case 7 where end7Data == nil: end7Data = bytes
+            case 8 where end8Data == nil: end8Data = bytes
+            case 9 where usageData == nil: usageData = bytes
+            default: break
+            }
+        }
+
+        guard let usage = usageData else { return nil }
         let out = varintField(usage, field: 3)
         guard out > 0 else { return nil }
+
+        let started = timestampMs(startData)
+        let ended = max(timestampMs(end8Data), timestampMs(end7Data))
         let dur = ended - started
-        guard dur > 0, started > 0 else { return nil }
-        // Ignore requests that waited (human approval, rate limit, sleep) and would skew speed.
-        if dur > 120_000 && (out / (dur / 1000.0)) < 5.0 {
-            return nil
-        }
+        guard dur > 0, started > 0,
+              !ScannerHelpers.isStalledSample(durationMs: dur, outputTokens: out)
+        else { return nil }
+
         return (startMs: started, durationMs: dur, outputTokens: out)
     }
 
@@ -180,10 +203,22 @@ public enum ProtobufReader {
     /// Extracts the model name from head and tail slices of a `gen_metadata` record.
     public static func parseGenModel(head: Data, tail: Data) -> String {
         if let inner = submessage(head, field: 1) {
-            let primary = wholeText(inner, field: 21)
-            if !primary.isEmpty { return primary }
-            let fallback = wholeText(inner, field: 19)
-            if !fallback.isEmpty { return fallback }
+            var primary: String?
+            var fallback: String?
+            for field in fields(in: inner) {
+                guard case let .bytes(bytes, true) = field.value else { continue }
+                if field.number == 21, primary == nil,
+                   let text = String(data: bytes, encoding: .utf8)
+                {
+                    primary = text
+                } else if field.number == 19, fallback == nil,
+                          let text = String(data: bytes, encoding: .utf8)
+                {
+                    fallback = text
+                }
+            }
+            if let primary, !primary.isEmpty { return primary }
+            if let fallback, !fallback.isEmpty { return fallback }
         }
         let tailPrimary = tailText(tail, field: 21)
         if !tailPrimary.isEmpty { return tailPrimary }

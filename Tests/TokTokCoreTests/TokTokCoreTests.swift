@@ -215,4 +215,31 @@ struct TokTokCoreTests {
         #expect(abs(result.samples[1].durationMs - 5000.0) < 2.0)
         #expect(result.samples[1].source == .commandCode)
     }
+
+    @Test("ScannerHelpers parses ISO8601 timestamps and rejects boolean JSON numbers")
+    func scannerHelperParsing() {
+        #expect(ScannerHelpers.jsonNumber(42) == 42)
+        #expect(ScannerHelpers.jsonNumber(true) == nil)
+        #expect(ScannerHelpers.jsonNumber(false) == nil)
+
+        let fractional = ScannerHelpers.parseISO8601Ms("2026-04-01T12:34:56.789Z")
+        let basic = ScannerHelpers.parseISO8601Ms("2026-04-01T12:34:56Z")
+        let offset = ScannerHelpers.parseISO8601Ms("2026-04-01T20:34:56+08:00")
+        #expect(fractional != nil)
+        #expect(basic != nil)
+        #expect(offset != nil)
+        if let fractional, let basic, let offset {
+            #expect(abs((fractional - basic) - 789.0) < 0.5)
+            #expect(abs(offset - basic) < 0.5)
+        }
+        #expect(ScannerHelpers.parseISO8601Ms("not-a-date") == nil)
+
+        // PiScanner falls back to record-level ISO8601 timestamp when message.timestamp is absent
+        let line = """
+        {"timestamp":"2026-04-01T12:34:56Z","message":{"role":"assistant","model":"claude-sonnet-4","durationMs":2000,"usage":{"output":100}}}
+        """
+        let sample = PiScanner.parseLine(line, path: "p")
+        #expect(sample != nil)
+        #expect(sample?.startMs == basic)
+    }
 }
