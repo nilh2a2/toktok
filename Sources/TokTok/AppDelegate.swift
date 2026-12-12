@@ -5,6 +5,7 @@ import TokTokCore
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
+    private let statusBarView = StatusBarView()
     private var popover: NSPopover!
     private let engine = TokSpeedEngine()
     private let viewModel = TokSpeedViewModel()
@@ -29,10 +30,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setupStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
-            button.imagePosition = .imageOnly
+            button.title = ""
+            button.image = nil
             button.target = self
             button.action = #selector(togglePopover(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+
+            statusBarView.frame = button.bounds
+            statusBarView.autoresizingMask = [.width, .height]
+            button.addSubview(statusBarView)
         }
     }
 
@@ -89,8 +95,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func updateStatusBar(with snapshot: TokSpeedSnapshot) {
         guard let button = statusItem.button else { return }
-        let rendered = StatusBarRenderer.render(snapshot: snapshot)
-        button.image = rendered.image
-        button.toolTip = rendered.tooltip
+        let layout = statusBarView.update(snapshot: snapshot)
+        statusItem.length = layout.width
+        statusBarView.frame = button.bounds
+        button.toolTip = layout.tooltip
     }
 }
