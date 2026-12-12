@@ -167,6 +167,9 @@ struct TokTokCoreTests {
         #expect(TokSpeedFormatting.formatRate(5.432) == "5.43")
         #expect(TokSpeedFormatting.formatRate(84.26) == "84.3")
         #expect(TokSpeedFormatting.formatRate(128.7) == "129")
+        #expect(TokSpeedFormatting.formatMenuBarRate(nil) == "— tok/s")
+        #expect(TokSpeedFormatting.formatMenuBarRate(84.26) == "84.3 tok/s")
+        #expect(TokSpeedFormatting.formatMenuBarRate(128.7) == "129 tok/s")
 
         #expect(TokSpeedFormatting.shortModelName("Claude Sonnet 4 (Thinking)") == "Sonnet 4")
         #expect(TokSpeedFormatting.shortModelName("anthropic/claude-sonnet-4-20250514") == "sonnet-4")

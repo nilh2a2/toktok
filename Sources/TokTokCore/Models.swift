@@ -111,7 +111,7 @@ public enum TokSpeedFormatting {
 
     /// Format the rate (bottom) line for the two-line menu bar item.
     public static func formatMenuBarRate(_ value: Double?) -> String {
-        "\(formatRate(value)) t/s"
+        "\(formatRate(value)) tok/s"
     }
 
     /// Strips ANSI escape sequences, control characters, and bidirectional override characters

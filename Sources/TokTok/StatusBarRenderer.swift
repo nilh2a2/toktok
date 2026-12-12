@@ -22,7 +22,7 @@ final class StatusBarView: NSView {
     private let bottomFont = NSFont.monospacedDigitSystemFont(ofSize: 9.0, weight: .medium)
 
     private var topText: String = "—"
-    private var bottomText: String = "— t/s"
+    private var bottomText: String = TokSpeedFormatting.formatMenuBarRate(nil)
 
     override var isFlipped: Bool { true }
 
@@ -53,7 +53,7 @@ final class StatusBarView: NSView {
             tooltip = "\(row.model)\n1m: \(r1)  ·  5m: \(r5)  ·  15m: \(r15) tok/s"
         } else {
             topText = "—"
-            bottomText = "— t/s"
+            bottomText = TokSpeedFormatting.formatMenuBarRate(nil)
             tooltip = "TokTok — waiting for data"
         }
 
