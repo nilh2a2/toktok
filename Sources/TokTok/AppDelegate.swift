@@ -1,0 +1,96 @@
+import AppKit
+import SwiftUI
+import TokTokCore
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var statusItem: NSStatusItem!
+    private var popover: NSPopover!
+    private let engine = TokSpeedEngine()
+    private let viewModel = TokSpeedViewModel()
+    private let launchAtLogin = LaunchAtLoginController()
+    private var pollTask: Task<Void, Never>?
+    private var eventMonitor: Any?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        setupStatusItem()
+        setupPopover()
+        updateStatusBar(with: .empty)
+        startPolling()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        pollTask?.cancel()
+        if let eventMonitor {
+            NSEvent.removeMonitor(eventMonitor)
+        }
+    }
+
+    private func setupStatusItem() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = statusItem.button {
+            button.imagePosition = .imageOnly
+            button.target = self
+            button.action = #selector(togglePopover(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
+    }
+
+    private func setupPopover() {
+        let rootView = PopoverView(
+            viewModel: viewModel,
+            launchAtLogin: launchAtLogin,
+            onQuit: { NSApp.terminate(nil) }
+        )
+
+        let hostingController = NSHostingController(rootView: rootView)
+        hostingController.sizingOptions = .preferredContentSize
+
+        let pop = NSPopover()
+        pop.behavior = .transient
+        pop.animates = true
+        pop.contentViewController = hostingController
+        self.popover = pop
+
+        eventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            guard let self, self.popover.isShown else { return }
+            self.popover.performClose(nil)
+        }
+    }
+
+    @objc private func togglePopover(_ sender: AnyObject?) {
+        guard let button = statusItem.button else { return }
+        if popover.isShown {
+            popover.performClose(sender)
+        } else {
+            launchAtLogin.refresh()
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            NSApp.activate(ignoringOtherApps: true)
+            Task { await refreshOnce() }
+        }
+    }
+
+    private func startPolling() {
+        pollTask?.cancel()
+        pollTask = Task { [weak self] in
+            guard let self else { return }
+            while !Task.isCancelled {
+                await self.refreshOnce()
+                try? await Task.sleep(for: .seconds(TokSpeedFormatting.refreshIntervalSeconds))
+            }
+        }
+    }
+
+    private func refreshOnce() async {
+        let snapshot = await engine.tick()
+        viewModel.snapshot = snapshot
+        updateStatusBar(with: snapshot)
+    }
+
+    private func updateStatusBar(with snapshot: TokSpeedSnapshot) {
+        guard let button = statusItem.button else { return }
+        let rendered = StatusBarRenderer.render(snapshot: snapshot)
+        button.image = rendered.image
+        button.toolTip = rendered.tooltip
+    }
+}
