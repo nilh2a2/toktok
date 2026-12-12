@@ -11,8 +11,8 @@ final class StatusBarView: NSView {
     private static let maxContentWidth: CGFloat = 86
     private static let linePitch: CGFloat = 9.0
 
-    private let topFont = NSFont.monospacedDigitSystemFont(ofSize: 9.0, weight: .semibold)
-    private let bottomFont = NSFont.systemFont(ofSize: 9.0, weight: .semibold)
+    private let topFont = NSFont.monospacedDigitSystemFont(ofSize: 9.0, weight: .medium)
+    private let bottomFont = NSFont.systemFont(ofSize: 9.0, weight: .medium)
 
     private var topText: String = "— t/s"
     private var bottomText: String = "tok/s"
